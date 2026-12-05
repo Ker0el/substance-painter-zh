@@ -2,7 +2,7 @@
 ; 构建：先运行根目录 build.bat 生成 dist\xingkong_zh，再运行本目录 build.bat
 ; 直接编译：ISCC.exe build.iss（可用 ISCC 环境变量指定编译器路径）
 #define MyAppName "星空汉化 · SP 中文插件"
-#define MyAppVersion "0.1.5"
+#define MyAppVersion "0.1.6"
 #define MyPublisher "星空汉化"
 #define MyUrl "https://space.bilibili.com/177308205"
 #define SrcDir AddBackslash(SourcePath) + "..\dist\xingkong_zh"

@@ -20,7 +20,7 @@ SOURCE_TRANSLATIONS = os.path.join(ROOT, "source", "translations")
 
 HAN = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 FORMATTED = re.compile(r"%[0-9]+|\{[0-9]+\}")
-UNWANTED = ("://", "\\", "<", ">", "{{", "${")
+UNWANTED = ("://", "\\", "{{", "${")
 DRIVE_ROOT = re.compile(r"^[A-Za-z]:[\/]")
 
 
@@ -39,7 +39,7 @@ def acceptable(source, target):
     target = target.strip()
     if not source or not target:
         return False
-    if len(source) > 140:
+    if len(source) > 600:
         return False
     if HAN.search(source) or not HAN.search(target):
         return False

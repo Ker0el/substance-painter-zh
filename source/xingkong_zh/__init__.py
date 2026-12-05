@@ -30,7 +30,7 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NATIVE_PATH = os.path.join(PLUGIN_ROOT, "native", "xingkong_zh_qt6.dll")
 TRANSLATIONS_DIR = os.path.join(PLUGIN_ROOT, "translations")
 BILIBILI_URL = "https://space.bilibili.com/177308205"
-APP_VERSION = "0.1.5"
+APP_VERSION = "0.1.6"
 API_VERSION = 1
 HOST_NAME = "Substance 3D Painter"
 # 宿主版本门槛：与 installer/build.iss 的 SupportedPainterMajorVersion 保持一致
@@ -524,6 +524,60 @@ def _collect_untranslated(show_message=True):
     except Exception as exc:
         _log("accessible walk failed:", exc)
 
+    # QML 面板（QQuickWidget）：文字由 Qt Quick 渲染，QPainter 钩子看不到，
+    # 单独遍历 QML 对象树收集 text / placeholderText。
+    try:
+        from PySide6.QtQuickWidgets import QQuickWidget as _QQuickWidget
+    except Exception:
+        _QQuickWidget = None
+    if _QQuickWidget is not None:
+        qml_seen = set()
+        qml_dump = []
+
+        def walk_qml(item, out=None, depth=0):
+            if item is None or depth > 24 or id(item) in qml_seen:
+                return
+            qml_seen.add(id(item))
+            for prop in ("text", "placeholderText", "title"):
+                try:
+                    value = item.property(prop)
+                except Exception:
+                    continue
+                if isinstance(value, str):
+                    add(value)
+                    if out is not None and value not in out:
+                        out.append(value)
+            try:
+                children = item.childItems()
+            except Exception:
+                children = []
+            for child in children:
+                walk_qml(child, out, depth + 1)
+
+        for widget in QtWidgets.QApplication.allWidgets():
+            if isinstance(widget, _QQuickWidget):
+                stats["qml"] = stats.get("qml", 0) + 1
+                try:
+                    texts = []
+                    walk_qml(widget.rootObject(), texts)
+                    qml_dump.append({
+                        "source": widget.source().toString(),
+                        "root": (widget.rootObject().metaObject().className()
+                                 if widget.rootObject() is not None else ""),
+                        "texts": texts,
+                    })
+                except Exception as exc:
+                    _log("qml walk failed:", exc)
+
+        try:
+            path = os.path.join(os.path.expanduser("~"), "Desktop",
+                                "xingkong_sp_qml.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(qml_dump, handle, ensure_ascii=False, indent=1)
+            _log(f"qml dump -> {path} ({len(qml_dump)} widgets)")
+        except Exception as exc:
+            _log("qml dump failed:", exc)
+
     # 4. 控件文本 / 菜单 / tooltip / 下拉项
     for widget in QtWidgets.QApplication.allWidgets():
         stats["widgets"] += 1
@@ -550,6 +604,72 @@ def _collect_untranslated(show_message=True):
                     add(action.text())
             except Exception:
                 pass
+
+    # 5. 来源探针：定位「词库有译名但界面仍是英文」的文本在哪里（只读）
+    try:
+        watch = ("All libraries", "Starter assets", "Your assets",
+                 "System fonts", "User fonts")
+        probe = []
+
+        def chain_of(obj, depth=6):
+            names = []
+            node = obj
+            for _ in range(depth):
+                if node is None:
+                    break
+                try:
+                    names.append(node.metaObject().className())
+                except Exception:
+                    break
+                node = node.parent()
+            return names
+
+        for widget in QtWidgets.QApplication.allWidgets():
+            values = []
+            for attribute in ("text", "windowTitle", "toolTip",
+                              "accessibleName", "placeholderText"):
+                try:
+                    value = getattr(widget, attribute)()
+                except Exception:
+                    continue
+                if isinstance(value, str):
+                    values.append(value)
+            hits = [v for v in values if any(t in v for t in watch)]
+            if hits:
+                probe.append({"kind": "widget",
+                              "class": widget.metaObject().className(),
+                              "objectName": widget.objectName(),
+                              "chain": chain_of(widget),
+                              "text": hits})
+            if isinstance(widget, QtWidgets.QAbstractItemView):
+                model = widget.model()
+                if model is None:
+                    continue
+                try:
+                    rows = min(model.rowCount(), 500)
+                    cols = max(1, min(model.columnCount(), 4))
+                    for row in range(rows):
+                        for col in range(cols):
+                            index = model.index(row, col)
+                            value = model.data(
+                                index, QtCore.Qt.ItemDataRole.DisplayRole)
+                            if isinstance(value, str) and any(
+                                    t in value for t in watch):
+                                probe.append({
+                                    "kind": "model",
+                                    "view": widget.metaObject().className(),
+                                    "model": model.metaObject().className(),
+                                    "row": row, "col": col,
+                                    "text": value})
+                except Exception:
+                    pass
+        path = os.path.join(os.path.expanduser("~"), "Desktop",
+                            "xingkong_sp_probe.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(probe, handle, ensure_ascii=False, indent=1)
+        _log(f"probe -> {path} ({len(probe)} hits)")
+    except Exception as exc:
+        _log("probe failed:", exc)
 
     path = os.path.join(os.path.expanduser("~"), "Desktop",
                         "xingkong_sp_untranslated.json")

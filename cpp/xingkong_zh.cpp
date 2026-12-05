@@ -13,12 +13,14 @@
 #include <QGraphicsView>
 #include <QHash>
 #include <QIdentityProxyModel>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
 #include <QLocale>
 #include <QMap>
 #include <QPainter>
+#include <QPaintEngine>
 #include <QTextItem>
 #include <QTextDocument>
 #include <QPlainTextEdit>
@@ -1602,6 +1604,106 @@ bool hookQtGuiSymbol(HMODULE qtGui, const char *symbol, Function hook,
                                    reinterpret_cast<void *>(hook));
 }
 
+// ---------------------------------------------------------------------------
+// 画布层钩子：Qt 内部（QTextLayout / QTextDocument / 自绘 delegate）在 Qt6Gui
+// 模块内部直接调用 QPainter::drawTextItem，不经过任何导入表，上面的 IAT 钩子
+// 抓不到。这里替换 QPaintEngine::drawTextItem 的虚表槽——所有文字的最终出口，
+// 覆盖富文本标签、面包屑、自绘列表等。
+// 只翻译「画到 QWidget 上」的文字；离屏 QImage/QPixmap（导出、缩略图缓存）
+// 仍由 translateForPainter 内部拒绝，避免污染导出结果。
+// ---------------------------------------------------------------------------
+using EngineDrawTextItemF = void (*)(QPaintEngine *, const QPointF &, const QTextItem &);
+
+EngineDrawTextItemF g_engineDrawTextItem = nullptr;
+void **g_engineVtableSlot = nullptr;
+void *g_engineVtableOriginal = nullptr;
+
+void hookEngineDrawTextItem(QPaintEngine *engine, const QPointF &pos,
+                            const QTextItem &item) {
+    if (!g_engineDrawTextItem)
+        return;
+    if (g_paintDepth > 0 || !g_enabled) {
+        g_engineDrawTextItem(engine, pos, item);
+        return;
+    }
+    QPainter *painter = engine ? engine->painter() : nullptr;
+    const QString text = item.text();
+    const QString target = (painter && !text.isEmpty() && text.size() <= 200)
+                               ? translateForPainter(painter, text)
+                               : QString();
+    if (target.isEmpty()) {
+        g_engineDrawTextItem(engine, pos, item);
+        return;
+    }
+    ++g_paintDepth;
+    const QFont oldFont = painter->font();
+    painter->setFont(item.font());
+    painter->drawText(pos, target);
+    painter->setFont(oldFont);
+    --g_paintDepth;
+}
+
+bool installEngineTextHook() {
+    if (g_engineVtableSlot)
+        return true;
+    HMODULE qtGui = GetModuleHandleW(L"Qt6Gui.dll");
+    if (!qtGui)
+        return false;
+    void *raster = reinterpret_cast<void *>(GetProcAddress(
+        qtGui, "?drawTextItem@QRasterPaintEngine@@UEAAXAEBVQPointF@@AEBVQTextItem@@@Z"));
+    void *blitter = reinterpret_cast<void *>(GetProcAddress(
+        qtGui, "?drawTextItem@QBlitterPaintEngine@@UEAAXAEBVQPointF@@AEBVQTextItem@@@Z"));
+    if (!raster && !blitter)
+        return false;
+
+    QImage probeImage(1, 1, QImage::Format_ARGB32);
+    QPainter probe(&probeImage);
+    QPaintEngine *engine = probe.paintEngine();
+    if (!engine) {
+        probe.end();
+        return false;
+    }
+    void **vtable = *reinterpret_cast<void ***>(engine);
+    bool patched = false;
+    for (int index = 0; index < 256 && !patched; ++index) {
+        void *entry = vtable[index];
+        if (entry != raster && entry != blitter)
+            continue;
+        DWORD oldProtect = 0;
+        if (!VirtualProtect(&vtable[index], sizeof(void *), PAGE_READWRITE,
+                            &oldProtect))
+            continue;
+        g_engineDrawTextItem = reinterpret_cast<EngineDrawTextItemF>(entry);
+        g_engineVtableSlot = &vtable[index];
+        g_engineVtableOriginal = entry;
+        vtable[index] = reinterpret_cast<void *>(&hookEngineDrawTextItem);
+        DWORD ignored = 0;
+        VirtualProtect(&vtable[index], sizeof(void *), oldProtect, &ignored);
+        FlushInstructionCache(GetCurrentProcess(), &vtable[index],
+                              sizeof(void *));
+        patched = true;
+    }
+    probe.end();
+    return patched;
+}
+
+void restoreEngineTextHook() {
+    if (!g_engineVtableSlot)
+        return;
+    DWORD oldProtect = 0;
+    if (VirtualProtect(g_engineVtableSlot, sizeof(void *), PAGE_READWRITE,
+                       &oldProtect)) {
+        *g_engineVtableSlot = g_engineVtableOriginal;
+        DWORD ignored = 0;
+        VirtualProtect(g_engineVtableSlot, sizeof(void *), oldProtect, &ignored);
+        FlushInstructionCache(GetCurrentProcess(), g_engineVtableSlot,
+                              sizeof(void *));
+    }
+    g_engineVtableSlot = nullptr;
+    g_engineDrawTextItem = nullptr;
+    g_engineVtableOriginal = nullptr;
+}
+
 bool installHooks() {
     if (g_hooksInstalled)
         return !g_slots.empty();
@@ -1637,11 +1739,13 @@ bool installHooks() {
     any |= hookQtGuiSymbol(
         qtGui, "?drawText@QPainter@@QEAAXHHHHHAEBVQString@@PEAVQRect@@@Z",
         &hookXYWH, &g_drawXYWH);
+    any |= installEngineTextHook();
     g_hooksInstalled = true;
     return any;
 }
 
 void restoreHooks() {
+    restoreEngineTextHook();
     for (auto it = g_slots.rbegin(); it != g_slots.rend(); ++it) {
         if (!it->slot || *it->slot != it->replacement)
             continue;
@@ -1673,7 +1777,7 @@ void scanAllWidgets() {
 XK_EXPORT int __cdecl xk_api_version() { return kApiVersion; }
 
 XK_EXPORT const wchar_t *__cdecl xk_build_id() {
-    return L"xingkong_zh_qt6 0.1.5";
+    return L"xingkong_zh_qt6 0.1.6";
 }
 
 XK_EXPORT void __cdecl xk_clear_translations() {
